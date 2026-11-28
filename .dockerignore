@@ -1,0 +1,21 @@
+# 构建上下文白名单式排除（PRD 17.1）：密钥、依赖缓存与运行时无关文件一律不入镜像
+# ⚠️ prompts 与 public 不得出现在本文件：runner 阶段需要它们作为运行时资源
+node_modules
+.next
+.git
+.gitignore
+.github
+.dockerignore
+.env
+.env*.local
+.env.example
+*.tsbuildinfo
+next-env.d.ts
+docs
+tests
+scripts
+Dockerfile
+docker-compose.yml
+nginx.conf.example
+README.md
+ZCODE.md

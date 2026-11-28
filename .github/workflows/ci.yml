@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test (T1-T10 + 第 2 轮加固回归, 模型全 mock)
+        run: npm run test
+      # 覆盖率门禁（第 8 轮 R4/F4）：vitest.config 的全局 + 按文件阈值只在 coverage
+      # 启用时生效——此前 CI 只跑 `vitest run`，第 4-7 轮逐步收紧的按文件线
+      # （provider.ts lines≥90、circuit.ts lines≥95/branches≥90 等）在 CI 是死信，
+      # 覆盖率回退不会被任何门禁拦截。阈值红线即发布红线。
+      - name: Test with coverage thresholds (per-file gates)
+        run: npm run test:coverage
+      - name: Redis 集成测试（REDIS_DB=15, 套件结束 FLUSHDB）
+        run: npm run test:redis
+        env:
+          REDIS_URL: redis://localhost:6379
+      - name: npm audit (high 以上阻断)
+        run: npm audit --audit-level=high
+
+  docker:
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: 构建镜像（standalone 产物）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: pet-health-analyzer:ci
+
+  deploy:
+    needs: docker
+    runs-on: ubuntu-latest
+    # GitHub 环境「production」配置必需审批者 = 部署手动审批（PRD 17.3）
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.REGISTRY }}/pet-health-analyzer:${{ github.sha }}
+            ${{ secrets.REGISTRY }}/pet-health-analyzer:latest
+      # 回滚：重新部署保留的最近 5 个镜像 tag 中的上一版（PRD 17.3），
+      # 可通过 REGISTRY 的 tag 保留策略自动清理只留 5 个。

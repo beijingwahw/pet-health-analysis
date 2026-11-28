@@ -1,0 +1,45 @@
+# 宠物健康分析应用 Nginx 参考配置（PRD 12.4 / 17.2）
+# ⚠️ client_max_body_size 14m 必须显式配置：默认 1m 会让正常上传直接 413
+# ⚠️ LB / 外部健康检查请指向 /api/ready（readiness，业务不可用时 503）而非
+#    /api/health（liveness，永远 200，探它无法发现业务停摆）。下方 location /
+#    已覆盖 /api/ready，无需单独配置；仅需把 LB 探活路径改为 /api/ready。
+# ⚠️ X-Forwarded-For 信任模型（P0-2 修复）：
+#    本配置用 $remote_addr 覆盖客户端可能伪造的 XFF，应用侧按 TRUSTED_PROXY_HOPS=1 从右取第 1 段。
+#    若本 Nginx 前面还有 CDN / 云 LB（即多层代理），必须：
+#      1) 把下方 $remote_addr 改回 $proxy_add_x_forwarded_for（保留追加语义）；
+#      2) 把应用的 TRUSTED_PROXY_HOPS 设为实际代理层数。
+#    否则会把 CDN 节点 IP 当成客户端 IP，导致全部用户共享一个限流桶。
+
+# 隐藏版本号（PRD 10.1 网络层）
+server_tokens off;
+
+upstream app {
+    server app:3000;  # docker-compose 服务名，裸机部署改为 127.0.0.1:3000
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    # 10MB 图片 base64 后约 14MB，请求体上限与之匹配（PRD 10.1 应用层 14MB）
+    client_max_body_size 14m;
+
+    # 与超时分级匹配（R3.4：模型单次 45s < 接口整体 55s < Nginx 60s < 前端 65s，
+    # 严格递减确保后端 50401 优先到达用户，错误归因与排障 requestId 不丢失）
+    proxy_read_timeout 60s;
+    proxy_send_timeout 60s;
+
+    location / {
+        proxy_pass http://app;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        # 用真实连接地址覆盖客户端可能伪造的 X-Forwarded-For，
+        # 应用侧按 TRUSTED_PROXY_HOPS=1 从右取第 1 段（P0-2）
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# 生产环境在最外层统一终止 HTTPS 并回填 X-Forwarded-Proto https、仅暴露 443。
+# 应用已内置 HSTS / CSP / nosniff 等安全响应头（next.config.ts），Nginx 无需重复添加。

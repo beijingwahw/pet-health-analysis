@@ -1,0 +1,65 @@
+# 一键起 nginx + app + redis。
+#
+# ⚠️ 生产形态契约（R1/P0-2）：app 前必须有可信代理回填 X-Forwarded-For。
+#   Next.js Node Runtime 拿不到 socket remote address——直连 3000 端口时所有
+#   不带代理头的用户会折叠成同一个 "unknown" 限流身份：全站共享 5 次/分钟，
+#   第 6 个请求起所有正常用户被 429 拒绝；同时自带 XFF 的攻击者反而拿到独立桶。
+#
+#   方案 A（本文件采用，推荐）：compose 内置 Nginx 作为唯一入口（80），
+#     app 只在内网 expose 3000。`docker compose up -d` 即自带可信代理，
+#     与 TRUSTED_PROXY_HOPS=1 默认值一致。
+#   方案 B（刻意匿名直连，不推荐）：删掉 nginx 服务，把 app 的 expose 改回
+#     ports: ["3000:3000"]，并必须同时设 EXPECT_TRUSTED_PROXY=false 与
+#     UNKNOWN_IP_STRATEGY=permissive——此形态下单 IP 限流与管理端按 IP 封禁
+#     均失效，只剩全局限流一道防线（见 .env.example 注释）。
+services:
+  app:
+    build: .
+    expose:
+      - "3000" # 不直接映射宿主机端口，入口统一走 nginx
+    # 优雅停机（第 4 轮 R3）：SIGTERM 后 app 进入排水（readiness 503、新请求 50301），
+    # 等待在途模型调用完成（DRAIN_TIMEOUT_MS 默认 10s）再退出。宽限期需覆盖排水超时。
+    # 时序预算（第 6 轮 R2）：DRAIN_TIMEOUT_MS 10s + RELEASE_FLUSH_TIMEOUT_MS 2s = 12s < 20s——
+    # 退出前冲刷在途租约释放后仍留 8s 余量；改任一超时须同步复核此算式。
+    stop_grace_period: 20s
+    # 密钥可能在 .env 或 .env.local，两者均可选（本地常见 .env.local）
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.local
+        required: false
+    depends_on:
+      - redis
+    restart: unless-stopped
+    # 注：HEALTHCHECK 探 /api/ready（业务可用性）。容器 unhealthy 本身不会触发重启
+    # （unless-stopped 仅在进程退出时重启），维护模式/成本熔断期间不会被无限重启，这是安全的。
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "80:80"
+    volumes:
+      # 参考配置直接挂载为默认 server（upstream 已指向本编排的 app 服务名）
+      - ./nginx.conf.example:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # 丢失途径有两条，防线各有一条（第 9 轮 R1/F2）：
+    # 1) 内存淘汰——maxmemory-policy noeviction 挡住（键被挤掉=护栏静默失效）；
+    # 2) 磁盘重建——数据卷 + AOF 挡住（本服务存放 flag:cost_limited / stat:analyze:* /
+    #    cost:basis:*，compose down/up（升级、宿主重启、迁移）若无持久化即全部蒸发：
+    #    已触发的成本熔断失效=当日预算被重置、7 日统计归零）。
+    # AOF everysec：RPO≈1s，与「护栏数据」的重量匹配。
+    # maxmemory 需与容量规划匹配（每请求约 3 个限流键 + 每日 1 个统计 HASH）。
+    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+
+# 护栏数据的持久化卷：named volume 在 compose down 后保留（down -v 才删除），
+# 与「存放不可丢失数据的实例」的承诺对齐（PRD 15.2 RPO）。
+volumes:
+  redis-data:
